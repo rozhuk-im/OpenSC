@@ -53,9 +53,7 @@ static struct sc_card_driver masktech_drv = {
 };
 
 struct masktech_private_data {
-	/* save the key reference set at set_masktech_set_security_env to recover it as the signature step */
-	int	rsa_key_ref;
-
+	const sc_security_env_t *env;
 };
 
 static int masktech_match_card(sc_card_t * card)
@@ -81,10 +79,12 @@ static int masktech_init(sc_card_t * card)
 
 	/* supported RSA keys and how padding is done */
 	flags = SC_ALGORITHM_RSA_PAD_PKCS1 | SC_ALGORITHM_RSA_HASH_NONE;
+
 	_sc_card_add_rsa_alg(card, 1024, flags, 0);
 	_sc_card_add_rsa_alg(card, 2048, flags, 0);
 	_sc_card_add_rsa_alg(card, 3072, flags, 0);
 	card->caps |= SC_CARD_CAP_APDU_EXT;
+
 	return SC_SUCCESS;
 }
 
@@ -103,24 +103,30 @@ static int masktech_set_security_env(sc_card_t *card,
                                      const sc_security_env_t *env,
                                      int se_num)
 {
-	struct masktech_private_data *private_data;
+	struct masktech_private_data *private_data = card->drv_data;
+	sc_security_env_t se_env;
+
+	if (private_data == NULL)
+		return SC_ERROR_INTERNAL;
+	if (!env)
+		return SC_ERROR_INVALID_ARGUMENTS;
 	sc_log(card->ctx,  "masktech_set_security_env(), keyRef = 0x%0x, algo = 0x%0lx\n",
 		 *env->key_ref, env->algorithm_flags);
 
-	private_data = (struct masktech_private_data *) card->drv_data;
-	if (!private_data)
-		return SC_ERROR_INTERNAL;
+	private_data->env = env;
 
-	/* save the key reference */
 	if (env->flags & SC_SEC_ENV_KEY_REF_PRESENT) {
 		if (env->key_ref_len != 1) {
 			sc_log(card->ctx,  "Invalid key reference supplied.\n");
 			return SC_ERROR_NOT_SUPPORTED;
 		}
-		private_data->rsa_key_ref = env->key_ref[0];
 	}
 
-	return iso_ops->set_security_env(card, env, se_num);
+	/* Unset SC_SEC_ENV_FILE_REF_PRESENT. */
+	se_env = *env;
+	se_env.flags &= ~SC_SEC_ENV_FILE_REF_PRESENT;
+
+	return iso_ops->set_security_env(card, &se_env, se_num);
 }
 
 static int masktech_compute_signature(sc_card_t *card,
@@ -129,40 +135,25 @@ static int masktech_compute_signature(sc_card_t *card,
                                       u8 * out,
                                       size_t outlen)
 {
+	struct masktech_private_data *private_data = card->drv_data;
+	u8 tmp[64]; // large enough for SHA512
+	size_t tmplen = sizeof(tmp);
 
-	struct masktech_private_data *private_data;
-	u8 sha256hash[32];
-	static const u8 hdr_sha256[] = {
-		0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
-		0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
-	};
-	assert(card != NULL && data != NULL && out != NULL);
-	sc_log(card->ctx,  "masktech_compute_signature()\n");
-
-	/* retrieve the key reference */
-	private_data = (struct masktech_private_data *) card->drv_data;
-	if (!private_data)
+	if (private_data == NULL)
 		return SC_ERROR_INTERNAL;
+	if (card == NULL || data == NULL || out == NULL)
+		return SC_ERROR_INVALID_ARGUMENTS;
+	sc_log(card->ctx,  "masktech_compute_signature(), datalen = %zu\n", datalen);
 
-	if (private_data->rsa_key_ref == 0x88)
+	if (private_data->env->key_ref[0] == 0x88)
 	{
-		/* for this key reference, the card supports only SHA256 hash and the hash is computed using a digest info */
-		/* check that it is a SHA256 with digest info*/
-		if ((datalen != sizeof(hdr_sha256) + 32) || (memcmp(hdr_sha256, data, sizeof(hdr_sha256)) != 0))
-		{
-			sc_log(card->ctx,  "It is not a SHA256 with digestinfo\n");
-			return SC_ERROR_NOT_SUPPORTED;
+		if (sc_pkcs1_strip_digest_info_prefix(NULL, data, datalen, tmp, &tmplen) == SC_SUCCESS) {
+			return iso_ops->compute_signature(card, tmp, tmplen, out, outlen);
 		}
-		/* extract the SHA-256 hash */
-		memcpy(sha256hash, (u8 *)(data+(datalen-32)), 32);//only last 32 byte => sha256
-		/* default ISO 7816 functions */
-		return iso_ops->compute_signature(card, sha256hash, 32, out, outlen);
+		/* No digest info present? Use the value as it is */
 	}
-	else
-	{
-		/* default ISO 7816 functions */
-		return iso_ops->compute_signature(card, data, datalen, out, outlen);
-	}
+	/* default ISO 7816 functions */
+	return iso_ops->compute_signature(card, data, datalen, out, outlen);
 }
 
 static int masktech_decipher(sc_card_t *card,
